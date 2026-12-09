@@ -300,33 +300,39 @@ func (o *officeAceSource) saveOfficeAcePoints() {
 // rule either freezes the drained case (the operator's #57 behaviour) or lets a
 // genuinely dead key cool down for ever; neither is acceptable.
 //
-// What does discriminate is the credit position, and the operator's direction
-// (2026-11-02) is to widen what the veto accepts:
+// The credit position is the discriminator, and the operator narrowed the veto
+// on 2026-12-09:
 //
-//	"余额为 0 就不该打上去，直接冷却中，后面有了余额才放开"
-//	"points 有读数即豁免 invalid，0 走 quota、>0 也走 quota 短冷却"
+//	"401是没有权限，那401这个账号肯定就废了 ... 碰到401，直接就把这个账号停了"
 //
-// i.e. the veto fires whenever a premium read has ever recorded a position for
-// the account, whatever that position is:
+//	zero       -> quota park; a refill revives it (#57).  This is the vendor's
+//	              billing refusal, not a permission verdict: the account has
+//	              nothing to spend, so waiting (and skipping it) is correct.
+//	positive   -> 账号异常 immediately.  A 401 with points in hand is the model
+//	              App Key / App Secret pair being rejected -- revoked, rotated,
+//	              or the entitlement behind it stopped.  Cooling it down only
+//	              re-selects it every five minutes and the operator sees a 限流
+//	              row that never recovers (2026-12-09: a 50-point account
+//	              answered APIG.1009 for days).
+//	unlimited  -> same as positive: nothing can be drained, so the key itself
+//	              was refused.
 //
-//	zero       -> quota park; a refill revives it (#57).
-//	positive   -> quota cooldown; the row stays usable and the next chat either
-//	              succeeds or cools down again.  This is the operator's measured
-//	              45 .. 3.3k-point rows, whose 401 is the IAM exchange racing
-//	              (#85 established that this vendor's IAM 401 is never the model
-//	              key dying -- the key is a long-lived App Key / App Secret pair).
-//	unlimited  -> same as positive: nothing to be drained.
+// This corrects the earlier widening (#104, 2026-11-02), which exempted any
+// account with a reading.  Its evidence (#85's "APIG.1009 is never the model
+// key dying") was measured on the READ path (IAM-signed models/balance calls);
+// chat authenticates with the long-lived App Key / App Secret pair over HTTP
+// Basic, and that pair really can be rejected.
 //
-// And it deliberately does NOT fire for an account no read has touched.  That
-// keeps the dead-key path for a source we know nothing about -- a relay whose
-// authExhausted is nil behaves identically -- and leaves the 账号异常 row with
-// its re-import guidance as the answer for a key that was refused before any
-// credit was ever read.
+// An account no read has touched also goes to 账号异常: there is no credit
+// opinion to consult, and a 401 that arrives before any read is the same
+// permission verdict.
 func (o *officeAceSource) officeAceRefusalIsCredits(id string) bool {
 	o.pointsMu.Lock()
 	defer o.pointsMu.Unlock()
-	_, seen := o.pointsAt[id]
-	return seen
+	if _, ok := o.pointsAt[id]; !ok {
+		return false
+	}
+	return o.points[id] == 0
 }
 
 // officeAceCreditsExhausted is the veto verdict for one account, in the shape

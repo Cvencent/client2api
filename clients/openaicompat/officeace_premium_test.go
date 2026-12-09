@@ -1054,14 +1054,15 @@ func TestOfficeAceLiveCreditKeepsDeadKeyInvalid(t *testing.T) {
 	}
 }
 
-// TestOfficeAceExhaustedVerdictStandsUntilAPositiveRead pins the veto
-// semantics after issue #104: a zero-credit read is a stable fact observed
-// across days, and the old 30-minute freshness window let the veto die exactly
-// when the 5-minute cooldown lapsed -- the next chat hit the drained package
-// and flipped the row to invalid, a state no sweep ever revisits (self-lock).
-// The verdict now stands until a positive read overwrites it; the positive
-// read also clears the parking, so a refilled account is back in rotation.
-func TestOfficeAceExhaustedVerdictStandsUntilAPositiveRead(t *testing.T) {
+// TestOfficeAceOnlyZeroReadingStandsAsTheCreditVerdict pins the veto
+// semantics after the 2026-12-09 operator ruling: only a ZERO reading is the
+// vendor's billing refusal (quota park, a refill revives it).  Every other
+// position -- positive or unlimited -- makes a 401 a credential verdict, so
+// the row is taken out of rotation instead of cooling down and retrying for
+// ever.  The zero verdict itself still stands across time (issue #104: the
+// old 30-minute freshness window died exactly when the 5-minute cooldown
+// lapsed).
+func TestOfficeAceOnlyZeroReadingStandsAsTheCreditVerdict(t *testing.T) {
 	o := &officeAceSource{source: &source{
 		now:     time.Now,
 		cooling: map[string]time.Time{},
@@ -1074,22 +1075,16 @@ func TestOfficeAceExhaustedVerdictStandsUntilAPositiveRead(t *testing.T) {
 	if o.officeAceCreditsExhausted("missing", now) {
 		t.Fatal("an account without a cached read must not count as exhausted")
 	}
-	// The meaning of this verdict widened with the 2026-11-02 reopen: it no
-	// longer asks "is the position zero" but "is this a credits matter at all".
-	// An unlimited position is still NOT a dead key -- its 401 is the same IAM
-	// race the operator measured on funded rows -- so it takes the quota path
-	// too.  What must stay false is an account no read has ever touched; that
-	// is the line above.
+	// An unlimited position cannot be drained, so a 401 there is the key
+	// itself being refused -- the operator's "401 就是废了，直接停".
 	o.noteOfficeAcePoints("b", -1, now)
-	if !o.officeAceCreditsExhausted("b", now) {
-		t.Fatal("an unlimited position must still keep the row off the dead-key path (issue #104)")
+	if o.officeAceCreditsExhausted("b", now) {
+		t.Fatal("an unlimited position was read as credits; its 401 must stop the key (2026-12-09)")
 	}
-	// A positive read ends the *parking* -- it clears it at read time, so a
-	// refilled account returns to rotation without waiting -- but it is still a
-	// credits position, so a later 401 cools down rather than killing the key.
+	// Same for a funded row: points in hand mean the 401 is about the key.
 	o.noteOfficeAcePoints("a", 4600, now.Add(time.Hour))
-	if !o.officeAceCreditsExhausted("a", now.Add(time.Hour)) {
-		t.Fatal("a funded row must keep the veto: its 401 is the token race, not a dead key (issue #104)")
+	if o.officeAceCreditsExhausted("a", now.Add(time.Hour)) {
+		t.Fatal("a funded row was read as credits; its 401 must stop the key (2026-12-09)")
 	}
 	// That the positive read also clears the parking (so a refilled account
 	// returns to rotation without waiting) is covered end-to-end by

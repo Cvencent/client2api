@@ -18501,6 +18501,11 @@ async function renderPlatforms(preserveDraft = false) {
     return;
   }
   const c = (cfg.data && cfg.data.config) || {};
+  // 配置 disabled 列表里的模块是「按设计不装载」：它没有目录是预期状态，
+  // 不是读取失败。把它当 catalogFaults 会让整页保存永久被拒（issue #180
+  // 的守卫误伤）——2026-12-09 现场：tabbit 已 disabled，platforms.tabbit
+  // 还留着 model_priorities，于是保存永远报「目录响应里没有这个平台」。
+  const disabledModules = new Set(((c.disabled || []).map(x => String(x).trim().toLowerCase())).filter(Boolean));
   const draft = preserveDraft ? capturePlatformDraft() : null;
   SOURCE_DEFS = c.sources || {};
   BUILTIN_SOURCES = new Set((cfg.data && cfg.data.builtin_sources) || []);
@@ -18555,6 +18560,10 @@ async function renderPlatforms(preserveDraft = false) {
   // 平台缺席目录响应（模块这次没上报）也算 fault，前提是它本来有模型配置
   // 可丢：一张从没配过模型优先级/黑名单的卡，空渲染也删不了什么。
   for (const n of Object.keys(policy)) {
+    // A module the operator disabled on purpose never publishes a catalogue;
+    // its absence is the expected state, not a read failure.  Flagging it here
+    // blocked every save on the page (2026-12-09: tabbit).
+    if (disabledModules.has(n.toLowerCase())) continue;
     const entry = policy[n] || {};
     const carries = (entry.model_priorities && Object.keys(entry.model_priorities).length) ||
       (Array.isArray(entry.disabled_models) && entry.disabled_models.length);
@@ -18566,6 +18575,7 @@ async function renderPlatforms(preserveDraft = false) {
     catalogFaults: catalogFaults,
     modelInfos: modelInfos,
     names: names,
+    disabledModules: disabledModules,
     baseline: JSON.parse(JSON.stringify(policy)),
     clientBaseline: JSON.parse(JSON.stringify(clientCfg)),
     poolBaseline: JSON.parse(JSON.stringify(c.pool || {})),
@@ -18609,6 +18619,7 @@ async function renderPlatforms(preserveDraft = false) {
     const mifAcct = entry.max_in_flight_per_account == null || entry.max_in_flight_per_account === 0 ? "" : String(entry.max_in_flight_per_account);
     const res = entry.reserve_credits == null || entry.reserve_credits === 0 ? "" : String(entry.reserve_credits);
     const orphan = !knownPlats.has(n);
+    const disabledMod = disabledModules.has(n.toLowerCase());
     out.push('<div class="pfplat' + (orphan ? " orphan" : "") + '" data-client="' + esc(n) + '">');
     out.push('<div class="pfhead">' +
       '<button class="xs pfToggle" type="button" aria-expanded="false" title="展开 / 收起详情与模型清单">▸</button>' +
@@ -18637,9 +18648,11 @@ async function renderPlatforms(preserveDraft = false) {
       // 合法空态；后者是读取故障，卡片明说故障并提示保存已被拒，绝不能
       // 冒充「这个平台没有可调用的模型」。
       const fault = (PF.catalogFaults || {})[n];
-      out.push(fault
-        ? '<div class="state err">模型目录读取失败：' + esc(fault) + '。清单暂不可编辑，保存该平台会被拒绝。</div>'
-        : '<div class="hint">这个平台没有可调用的模型（模块未上报目录）。</div>');
+      out.push(disabledMod
+        ? '<div class="hint">模块已在配置里停用（disabled），没有模型目录；本卡的路由策略暂不生效，保存时原样保留，重新启用后再编辑。</div>'
+        : fault
+          ? '<div class="state err">模型目录读取失败：' + esc(fault) + '。清单暂不可编辑，保存该平台会被拒绝。</div>'
+          : '<div class="hint">这个平台没有可调用的模型（模块未上报目录）。</div>');
     } else {
       out.push('<input class="pfFilter" type="search" placeholder="过滤模型名" spellcheck="false" autocomplete="off">');
       out.push('<div class="pfgrid">');
@@ -19026,9 +19039,14 @@ async function savePlatforms() {
   }
   const changed = {};
   let bad = "", badReason = "";
+  const disabledMods = PF.disabledModules || new Set();
   for (const el of document.querySelectorAll("#pfBody .pfplat")) {
     const name = el.dataset.client;
     if (!name) continue;
+    // A disabled module publishes no catalogue rows, so a diff built from its
+    // card would read as "the operator cleared every model priority".  Its
+    // block is inert; preserve it verbatim and require a re-enable to edit.
+    if (disabledMods.has(name.toLowerCase())) continue;
     const base = (PF.baseline || {})[name] || {};
     const baseOff = (base.disabled_models || []).map(m => String(m).trim().toLowerCase()).filter(Boolean).sort();
     const basePrio = base.priority == null ? 0 : Number(base.priority) || 0;

@@ -7,34 +7,54 @@ import (
 	"time"
 )
 
-// officeace 的 invalid 量产（issue #104 的 2026-11-02 重开）。
+// officeace 的 401 语义：0 积分是账单拒绝，其余一律按凭据死掉处理。
 //
-// 现场：officeace invalid 9 / ready 3，其中至少 4 个在被误标时**是有余额的**
-// （45 ~ 3.3k 积分）。它们的 401 是 IAM 竞态形状，而当时的否决只认「最近一次读数
-// 恰好为 0」，于是这些行落进 kindAuth → 写 invalid → 自锁（选择器跳过、
-// 两个 sweep 也跳过，能清标记的 200 永远打不出去）。
+// 2026-11-02（#104）曾把否决宽化成「有过任何读数 → auth 一律走 quota 短冷却」，
+// 依据是 #85 的「APIG.1009 从来不是 key 死亡」。但 #85 测的是**读数路径**
+// （IAM 签名的 models/balance）；chat 用的是长期 App Key / App Secret 的 HTTP
+// Basic，这一对真的会被轮换/撤销。
 //
-// 操作员的方向：**读数有值即豁免 invalid**（0 走 quota、>0 也走 quota 短冷却），
-// 因为这家厂商的 IAM 401 从来不是模型 key 死亡（key 是长期 App Key / App Secret）。
+// 2026-12-09 操作员现场（账号 oa-9e28…，积分 50，APIG.1009 连续多天）证明宽化
+// 的后果是无限循环：5 分钟冷却到点 → 选中 → 401 → 再冷却，面板显示「限流」但
+// 永远不会恢复。操作员的口径：
 //
-// 判别信号只能是「这个账号有没有过读数」，不能是拒绝文本：这家厂商对**耗尽的**
-// 订阅回的就是同一句 `AppKey or AppSecret is invalid` + APIG.1009（premium 测试里
-// 的 officeAceDrainedSubscriptionJSON 就是这个形状），文本无法区分两者。
+//	"401是没有权限，那401这个账号肯定就废了 ... 碰到401，直接就把这个账号停了"
+//
+// 现行语义：只有**读数为 0** 的 401 走 quota 冷却（这是厂商的账单拒绝，充值/
+// 签到即可复活，#57）；正数 / 不限量 / 从未读过一律 kindAuth → 账号异常。
+// 拒绝文本仍然不能作为判别信号：厂商对耗尽的订阅回的就是同一句
+// `AppKey or AppSecret is invalid` + APIG.1009（officeAceDrainedSubscriptionJSON
+// 就是这个形状）。
 
-// TestOfficeAceVetoCoversAnyCreditPosition 钉住重开后的语义：只要有过读数（0 /
-// 正数 / 不限量），auth 形状的拒绝都走 quota；唯独「从未读过」保持死 key 路径。
-func TestOfficeAceVetoCoversAnyCreditPosition(t *testing.T) {
+// TestOfficeAceVetoOnlyZeroCreditIsCredits pins the narrowed veto: a zero
+// reading is the billing refusal (quota cooldown), everything else is a
+// permission verdict (账号异常) -- including an account no read has touched.
+func TestOfficeAceVetoOnlyZeroCreditIsCredits(t *testing.T) {
 	o := &officeAceSource{source: &source{now: time.Now, cooling: map[string]time.Time{}}}
 	now := time.Now()
 
 	if o.officeAceRefusalIsCredits("never-read") {
-		t.Fatal("从未读过余额的账号被豁免了：这条路径必须留作死 key（账号异常 + 重新导入）")
+		t.Fatal("从未读过余额的账号被豁免了：没有读数就没有账单解释，401 必须按凭据死掉处理")
 	}
 
-	for _, pos := range []int64{0, 1, 45, 3300, -1} {
-		o.noteOfficeAcePoints("a", pos, now)
-		if !o.officeAceRefusalIsCredits("a") {
-			t.Errorf("读数 %d 的账号没有被豁免：它的 401 会写成 invalid 并自锁（issue #104）", pos)
+	o.noteOfficeAcePoints("drained", 0, now)
+	if !o.officeAceRefusalIsCredits("drained") {
+		t.Fatal("读数为 0 的账号没有走 quota：厂商的耗尽 401 会被标成「账号异常」，充值后也无法自动复活（issue #57）")
+	}
+
+	cases := []struct {
+		id  string
+		pos int64
+	}{
+		{"one", 1},
+		{"funded", 45},
+		{"big", 3300},
+		{"unlimited", -1},
+	}
+	for _, c := range cases {
+		o.noteOfficeAcePoints(c.id, c.pos, now)
+		if o.officeAceRefusalIsCredits(c.id) {
+			t.Errorf("读数 %d 的账号仍被豁免：它的 401 会停在 5 分钟冷却里无限循环，而不是直接停用（2026-12-09 操作员口径）", c.pos)
 		}
 	}
 }
@@ -51,12 +71,13 @@ func TestOfficeAceVetoReadsTheRefusalText(t *testing.T) {
 	}
 }
 
-// TestOfficeAceVetoKeepsFundedRowsOutOfInvalid 是端到端形态：有余额的账号走到
-// chat 401 之后，行必须留在可用/冷却路径上，而不是 invalid。
-func TestOfficeAceVetoKeepsFundedRowsOutOfInvalid(t *testing.T) {
+// TestOfficeAceFundedKeyStopsOnTheFirstRefusal is the operator's 2026-12-09
+// shape: a positive-balance account whose model key is rejected with a 401 must
+// be taken out of rotation immediately (账号异常), not cooled down and retried
+// every five minutes while the panel shows 限流.
+func TestOfficeAceFundedKeyStopsOnTheFirstRefusal(t *testing.T) {
 	var chatCalls atomic.Int32
-	// 订阅里有一笔余额（5300 额度、用了 0），chat 仍然回 401 —— 操作员量到的
-	// 「正积分账号 IAM 竞态」形状。
+	// 5300 额度、用了 0：积分充足，chat 仍回 401 APIG.1009。
 	funded := `{
   "subscribe_status": "SUBSCRIBED",
   "skus": [{
@@ -88,8 +109,10 @@ func TestOfficeAceVetoKeepsFundedRowsOutOfInvalid(t *testing.T) {
 		if a.ID != id {
 			continue
 		}
-		if a.State == "invalid" {
-			t.Fatalf("有余额的账号被 401 标成了 invalid：自锁后两个 sweep 与选择器都跳过它，能清标记的 200 永远打不出去（issue #104）")
+		if a.State != "invalid" {
+			t.Fatalf("state after a funded 401 = %q, want invalid：有积分的 401 是凭据被拒，不能停在冷却里无限重试", a.State)
 		}
+		return
 	}
+	t.Fatalf("account %s missing from %+v", id, records)
 }
