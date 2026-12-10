@@ -179,6 +179,32 @@ var promptTooLongMarkers = []string{
 	"maximum context length",
 }
 
+// contentFilterMarkers name the upstream CONTENT-SAFETY filter, not the
+// credential and not the request shape.  The live shape is the iflytek-spark
+// backend behind several loomy models:
+//
+//	400 {"error":{"message":"内容可能包含敏感信息，无法处理，请调整后重试",
+//	      "type":"data_inspection_failed","code":400,
+//	      "metadata":{"provider_name":"iflytek-spark-loomy-2"}}}
+//
+// The filter's verdict is per-VENDOR, not per-request: the same conversation
+// history that fails here is served by a sibling platform (the 2026-11-24
+// report shows loomy refusing for days while codearts/workbuddy sat ready).
+// Reading it as a generic 400 -- terminal under the gateway's 400/422 rule --
+// plus conversation stickiness turned one filtered message into an endless
+// 502 loop whose remedy (edit the text) the operator does not know they hold.
+// Naming the filter lets the gateway hop ONE platform, the same bound the
+// image-refusal family uses (issue #243).
+var contentFilterMarkers = []string{
+	"data_inspection_failed",
+	"内容可能包含敏感信息",
+	"内容包含敏感信息",
+	"敏感信息，无法处理",
+	"content filter",
+	"content_filter",
+	"sensitive content",
+}
+
 // wireUnicodeEscapeRE matches a JSON \uXXXX escape inside an upstream body.
 var wireUnicodeEscapeRE = regexp.MustCompile(`(?i)\\u([0-9a-f]{4})`)
 
@@ -206,6 +232,21 @@ func (e *apiError) promptTooLong() bool {
 	}
 	msg := strings.ToLower(unescapeWireEscapes(e.Message))
 	for _, marker := range promptTooLongMarkers {
+		if strings.Contains(msg, strings.ToLower(marker)) {
+			return true
+		}
+	}
+	return false
+}
+
+// contentFiltered reports whether this refusal came from the vendor's content
+// safety filter rather than from the credential or the request shape.
+func (e *apiError) contentFiltered() bool {
+	if e == nil {
+		return false
+	}
+	msg := strings.ToLower(unescapeWireEscapes(e.Message))
+	for _, marker := range contentFilterMarkers {
 		if strings.Contains(msg, strings.ToLower(marker)) {
 			return true
 		}
@@ -257,6 +298,13 @@ func failureKind(err error) core.FailureKind {
 			return core.FailureRateLimited
 		case api.Status == http.StatusPaymentRequired:
 			return core.FailureQuota
+		case api.contentFiltered():
+			// The vendor's content-safety filter refused THIS text.  Filters
+			// disagree per vendor: the same conversation a sibling platform
+			// serves, this backend blocks (2026-11-24: loomy refused for days
+			// while codearts/workbuddy sat ready).  One platform hop is the
+			// answer, not a terminal 400.
+			return core.FailureImageRefused
 		case api.promptTooLong():
 			// Another account cannot make the same body smaller, and the
 			// gateway needs this kind to answer 400 + context_window_exceeded
@@ -295,6 +343,14 @@ func classifyFailure(err error, accountID string) error {
 	var api *apiError
 	if errors.As(err, &api) && failureKind(err) == core.FailureContextWindow {
 		return core.Fail("loomy", accountID, core.FailureContextWindow, api.Status, err)
+	}
+	// The content-filter refusal must reach the gateway as a classified
+	// Failure (image_refused vocabulary, nextPlatform=true): a bare error is
+	// unclassified and the gateway's 400/422 rule would end the request at
+	// this platform while a sibling that serves the same text sits next in
+	// the chain (2026-11-24 / 2026-12-10 现场).
+	if errors.As(err, &api) && failureKind(err) == core.FailureImageRefused {
+		return core.Fail("loomy", accountID, core.FailureImageRefused, api.Status, err)
 	}
 	// A 429 carries the vendor's own retry hint to the gateway, which parks the
 	// (account, model) pair for exactly that long instead of doubling its own
