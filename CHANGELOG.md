@@ -23,8 +23,8 @@
 
 ### Installer
 
-- `client2api-setup-0.7.93.exe`（空包，不含账号凭据或本机配置）
-  SHA256: `pending-local-build`
+- `client2api-setup-0.7.93.exe`（本机覆盖安装包，含本机账号数据，仅用于本机升级，不要外发）
+  SHA256: `8432bb68a44432225493b413a41d20db203f977a338794c89297cb2e4792952e`
 
 ## [0.7.92] - 2026-12-09
 
