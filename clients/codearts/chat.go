@@ -253,6 +253,10 @@ func (c *Client) openStream(ctx context.Context, req *core.ChatRequest, release 
 		st, probeErr := newProbedStream(ctx, resp.Body, c.cfg.firstTokenWait(), c.cfg.chunkWait(), release, acctID)
 		if probeErr != nil {
 			_ = resp.Body.Close()
+			// The output-budget ceiling can also arrive inside the 200 stream
+			// (the same 001001005 frame); classify it before the loop decides
+			// whether to rotate, so it leaves as a platform refusal.
+			probeErr = outputBudgetRefusal(probeErr, explicitMaxTokens(req))
 			lastErr, lastAcct = probeErr, acctID
 			// The probe only ever returns the vendor's per-minute token
 			// ceiling, which is per credential.  Classify it anyway rather than
@@ -317,7 +321,10 @@ func (c *Client) sendChat(ctx context.Context, acct account, req *core.ChatReque
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer resp.Body.Close()
-		return nil, readErrorBody(resp)
+		// A 400 that only exists because our max_tokens exceeded the vendor
+		// ceiling must reach the gateway as a platform-scoped refusal, not as
+		// this module's client error (see errOutputBudget).
+		return nil, outputBudgetRefusal(readErrorBody(resp), explicitMaxTokens(req))
 	}
 	return resp, nil
 }

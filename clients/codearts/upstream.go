@@ -111,8 +111,60 @@ func failureKindForErr(err error) core.FailureKind {
 	if errors.Is(err, context.Canceled) {
 		return core.FailureCallerCanceled
 	}
+	var budget *errOutputBudget
+	if errors.As(err, &budget) {
+		// The vendor refused the output budget THIS platform will serve, and
+		// said so with a 400 that names no parameter.  The account is
+		// healthy and every account here shares the ceiling, so nothing is
+		// parked and nothing rotates -- the request belongs on a platform
+		// whose ceiling accepts it.
+		return core.FailureModelRefused
+	}
 	k, _ := classifyErr(err)
 	return failureKind(k)
+}
+
+// maxTokensCeiling is the vendor's hard cap on one chat call's output budget.
+// Measured live (2026-12-15): max_tokens 131072 answers 200; 131073 answers
+// 400 `InferHub.001001005.400: The request param is invalid, Please check it`.
+// The message names no parameter, so the only way to tell this refusal from a
+// genuinely malformed request is the budget we just sent.
+const maxTokensCeiling = 131072
+
+// errOutputBudget marks a 001001005 refusal that exists only because the
+// caller's max_tokens exceeded the ceiling.  It has to leave this platform
+// without being read as a client bug: a sibling platform with a larger
+// ceiling can serve the same request (the 2026-12-15 report: MiniMax Code's
+// calls died on codearts while the rest of the chain sat healthy).
+type errOutputBudget struct{ err error }
+
+func (e *errOutputBudget) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *errOutputBudget) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+// outputBudgetRefusal wraps a refusal when — and only when — it is the
+// output-budget ceiling answering the value we ourselves put on the wire.
+// Everything else keeps its original classification, so a malformed request
+// still ends the chain and a low ceiling is never guessed.
+func outputBudgetRefusal(err error, sentMaxTokens int) error {
+	if err == nil || sentMaxTokens <= maxTokensCeiling {
+		return err
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "001001005") || !strings.Contains(msg, "request param is invalid") {
+		return err
+	}
+	return &errOutputBudget{err: err}
 }
 
 // Regexes the reference implementation uses to recognise failures that arrive
@@ -554,14 +606,36 @@ func (c *Client) buildChatBody(req *core.ChatRequest, sessionID string) ([]byte,
 // maxTokensFor resolves the output budget: the caller's own cap if it set one,
 // otherwise the module's default.
 //
-// The caller's value is NOT clamped by the per-model budget.  A caller that
-// asked for a specific number gets that number; the model budget is only what
-// the gateway fills in when nobody asked.
+// The caller's value is clamped to the vendor's hard ceiling.  A caller that
+// asks for more than the vendor will serve used to get a bare 400
+// (`InferHub.001001005.400 "The request param is invalid"`) that named no
+// parameter and ended the whole chain (2026-12-15: MiniMax Code asked for
+// more than 131072 and every codearts request died).  Asking for the most
+// this platform can actually give serves the request instead; the caller's
+// own intent above that ceiling is not achievable here, and a log line says
+// what was sent.
 func (c *Client) maxTokensFor(req *core.ChatRequest) int {
+	n := c.cfg.maxTokens()
 	if req != nil && req.MaxTokens != nil && *req.MaxTokens > 0 {
-		return *req.MaxTokens
+		n = *req.MaxTokens
 	}
-	return c.cfg.maxTokens()
+	if n > maxTokensCeiling {
+		if c.deps.Logf != nil {
+			c.deps.Logf("codearts: max_tokens %d exceeds the vendor ceiling %d; asking for %d", n, maxTokensCeiling, maxTokensCeiling)
+		}
+		return maxTokensCeiling
+	}
+	return n
+}
+
+// explicitMaxTokens returns the caller's own budget, before any clamp, so the
+// refusal wrapper can tell "we asked for too much" from "we asked for what we
+// sent".  Zero when the caller left the budget to the gateway.
+func explicitMaxTokens(req *core.ChatRequest) int {
+	if req == nil || req.MaxTokens == nil || *req.MaxTokens <= 0 {
+		return 0
+	}
+	return *req.MaxTokens
 }
 
 // messageText flattens a core.Message into the single string the vendor's API
