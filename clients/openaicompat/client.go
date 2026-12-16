@@ -275,7 +275,7 @@ func (c *Client) Chat(ctx context.Context, req *core.ChatRequest) (core.Stream, 
 	}
 	core.NoteServedBy(req, rec.ID)
 	stream, err := c.doChat(ctx, prov, rec.ID, body)
-	if err != nil && core.FailureKindOf(err) == core.FailureUpstream {
+	if err != nil && core.FailureKindOf(err) == core.FailureUpstream && failureStatus(err) != http.StatusRequestEntityTooLarge {
 		// An upstream-classified fault is an edge hiccup, not a credential
 		// verdict: the same relay serves the next turn seconds later.  One
 		// immediate same-provider retry before the verdict is recorded rescues
@@ -320,6 +320,12 @@ func (c *Client) noteProviderFailure(id string, err error) {
 	// perfectly usable for every other request.
 	switch kind {
 	case core.FailureOther, core.FailureContextWindow, core.FailureContentBlocked, core.FailureModelRefused:
+		return
+	}
+	if kind == core.FailureUpstream && failureStatus(err) == http.StatusRequestEntityTooLarge {
+		// A 413 is request-scoped (see source.noteFailure): one oversized body
+		// must not spend the provider's failure budget and take a healthy
+		// endpoint offline for its smaller requests.
 		return
 	}
 	window := c.cfg.cooldown()

@@ -602,7 +602,7 @@ func (s *source) Chat(ctx context.Context, req *core.ChatRequest) (core.Stream, 
 		}
 		core.NoteServedBy(req, p.ID)
 		stream, err := transport.doChat(ctx, prov, p.ID, body)
-		if err != nil && core.FailureKindOf(err) == core.FailureUpstream {
+		if err != nil && core.FailureKindOf(err) == core.FailureUpstream && failureStatus(err) != http.StatusRequestEntityTooLarge {
 			// An upstream-classified fault (5xx, a bare non-envelope 404/498
 			// body) is an edge hiccup, not a credential verdict: the same relay
 			// serves the next turn seconds later.  One immediate same-account
@@ -905,7 +905,20 @@ func (s *source) noteFailure(id, key, base string, err error) {
 			case core.FailureAuth, core.FailureQuota:
 				s.parkLocked(id, kind, refusal)
 			case core.FailureUpstream:
-				s.parkLocked(id, core.FailureUpstream)
+				// A 413 "request body is too large" is a property of THIS
+				// request (its size or its attachments), not of the
+				// credential: the same key serves smaller requests seconds
+				// later.  Parking it used to take a single-account platform
+				// offline for every sibling request -- one oversized
+				// conversation's retry storm starved a healthy one, so the
+				// panel read "only one or two concurrent requests get through"
+				// on a platform whose ceiling was ten.  Leave the account
+				// ready; the failure still reaches the gateway, which raises a
+				// 413 to a failover and moves the request to a roomier
+				// platform.
+				if failureStatus(err) != http.StatusRequestEntityTooLarge {
+					s.parkLocked(id, core.FailureUpstream)
+				}
 			}
 			// A rejected key is terminal for a static API key: there is
 			// nothing to refresh, so cooling it down only re-selects it every

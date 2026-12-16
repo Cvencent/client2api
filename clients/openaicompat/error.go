@@ -503,10 +503,28 @@ func retryableChatError(err error) bool {
 		return false
 	}
 	switch f.Kind {
-	case core.FailureQuota, core.FailureRateLimited, core.FailureAuth, core.FailureUpstream:
+	case core.FailureQuota, core.FailureRateLimited, core.FailureAuth:
 		return true
+	case core.FailureUpstream:
+		// Re-sending the same oversized body to the same relay re-trips the
+		// same 413; every account on the platform shares its size ceiling.
+		// Stop the in-platform loop here so the gateway fails over to a roomier
+		// platform after one attempt instead of spending maxRotate round trips
+		// re-uploading a body the relay already refused.
+		return f.Status != http.StatusRequestEntityTooLarge
 	}
 	return false
+}
+
+// failureStatus returns the HTTP status carried by a classified *core.Failure,
+// or 0 when the error names none.  Callers use it to keep request-scoped
+// refusals (a 413 "body too large") from parking an otherwise healthy account.
+func failureStatus(err error) int {
+	var f *core.Failure
+	if errors.As(err, &f) {
+		return f.Status
+	}
+	return 0
 }
 
 // describeError is the one line Status()/Detail carries.
